@@ -1,0 +1,256 @@
+// ============================================
+// 多维表格（Bitable）核心元数据表结构
+// 基于 PostgreSQL + Prisma + TypeScript
+// ============================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// 1. Workspace 工作空间模型
+// 角色：组织管理多张表格，支持团队协作
+// ============================================
+model Workspace {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(255)
+  description String?  @db.Text
+  ownerId     String   @map("owner_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  isDeleted   Boolean  @default(false) @map("is_deleted")
+
+  // 关系
+  tables      Table[]
+  members     WorkspaceMember[]
+
+  @@map("workspaces")
+  @@index([ownerId], map: "idx_workspaces_owner")
+}
+
+// ============================================
+// 2. WorkspaceMember 工作空间成员模型
+// 角色：管理工作空间成员及其权限
+// ============================================
+model WorkspaceMember {
+  id          String   @id @default(uuid()) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  role        String   @db.VarChar(50) // owner, admin, editor, viewer
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  // 关系
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("workspace_members")
+  @@unique([workspaceId, userId], map: "workspace_members_workspace_id_user_id_key")
+  @@index([userId], map: "idx_workspace_members_user")
+}
+
+// ============================================
+// 3. Table 表格定义模型（核心）
+// 角色：存储用户创建的每一个"多维表格"的基本信息
+// ============================================
+model Table {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(255)
+  description String?  @db.Text
+  workspaceId String   @map("workspace_id") @db.Uuid
+  createdBy   String   @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  // 扩展字段
+  icon        String?  @db.VarChar(50) // 表格图标 emoji
+  isArchived  Boolean  @default(false) @map("is_archived")
+  isDeleted   Boolean  @default(false) @map("is_deleted")
+
+  // 关系
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  fields      Field[]
+  records     Record[]
+  views       View[]
+
+  @@map("tables")
+  @@index([workspaceId], map: "idx_tables_workspace")
+  @@index([createdBy], map: "idx_tables_created_by")
+}
+
+// ============================================
+// 4. Field 字段定义模型（核心）
+// 角色：定义表格的列结构，支持动态字段类型
+// ============================================
+model Field {
+  id            String   @id @default(uuid()) @db.Uuid
+  tableId       String   @map("table_id") @db.Uuid
+  name          String   @db.VarChar(255)
+  type          String   @db.VarChar(50) // 字段类型：text, number, link_to_record 等
+  description   String?  @db.Text
+
+  // 字段序号（控制列显示顺序）
+  orderPosition Int      @default(0) @map("order_position")
+
+  // 字段配置（核心：用 Json 存储不同类型的特定配置）
+  // 示例：
+  //   select 类型: {"options": [{"id": "opt1", "name": "待处理", "color": "red"}]}
+  //   number 类型: {"format": "currency", "precision": 2, "symbol": "¥"}
+  //   formula 类型: {"expression": "SUM({price} * {quantity})", "returnType": "number"}
+  //   link_to_record 类型: {"foreignTableId": "table-uuid", "bidirectional": true}
+  props         Json     @default("{}")
+
+  // 字段约束
+  isRequired    Boolean  @default(false) @map("is_required")
+  isUnique      Boolean  @default(false) @map("is_unique")
+
+  // 系统字段（如创建时间、修改时间）不可删除
+  isSystem      Boolean  @default(false) @map("is_system")
+
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  // 关系
+  table         Table    @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  recordLinks   RecordLink[] // 作为源字段（正向关系）
+
+  @@map("fields")
+  @@index([tableId], map: "idx_fields_table_id")
+  @@index([type], map: "idx_fields_type")
+}
+
+// ============================================
+// 5. Record 记录存储模型（核心）
+// 角色：存储每一行数据，使用 Json 灵活存储单元格值
+// ============================================
+model Record {
+  id          String    @id @default(uuid()) @db.Uuid
+  tableId     String    @map("table_id") @db.Uuid
+
+  // 核心：用 Json 存储该行所有单元格的数据
+  // 数据结构：{"field_id1": "value1", "field_id2": 123, "field_id3": ["opt1", "opt2"]}
+  // 优势：
+  //   1. 动态扩展字段，无需 ALTER TABLE
+  //   2. 支持 GIN 索引，可对 Json 内部字段查询
+  //   3. 完美支持多维表格的灵活性需求
+  data        Json      @default("{}")
+
+  // 元数据
+  createdBy   String    @map("created_by") @db.VarChar(255)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedBy   String?   @map("updated_by") @db.VarChar(255)
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  // 软删除
+  isDeleted   Boolean   @default(false) @map("is_deleted")
+  deletedAt   DateTime? @map("deleted_at")
+
+  // 关系
+  table       Table     @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  sourceLinks RecordLink[] @relation("SourceRecord") // 作为源记录（发起关联）
+  targetLinks RecordLink[] @relation("TargetRecord") // 作为目标记录（被关联）
+
+  @@map("records")
+  @@index([tableId], map: "idx_records_table_id")
+  @@index([createdBy], map: "idx_records_created_by")
+}
+
+// ============================================
+// 6. View 视图定义模型
+// 角色：存储同一张表格的不同视图配置（如表格视图、看板视图、日历视图）
+// ============================================
+model View {
+  id          String   @id @default(uuid()) @db.Uuid
+  tableId     String   @map("table_id") @db.Uuid
+  name        String   @db.VarChar(255)
+  type        String   @default("grid") @db.VarChar(50) // 视图类型：grid, kanban, calendar, gallery, form
+
+  // 视图配置（Json 存储不同视图类型的特定配置）
+  // 示例：
+  //   grid 类型: {"columns": ["field1", "field2"], "frozenColumnCount": 1}
+  //   kanban 类型: {"groupBy": "status_field_id", "cardTitle": "title_field_id"}
+  //   calendar 类型: {"dateField": "due_date", "titleField": "task_name"}
+  //   filter: {"conditions": [{"fieldId": "f1", "operator": "contains", "value": "关键词"}]}
+  //   sort: [{"fieldId": "f1", "desc": true}]
+  props       Json     @default("{}")
+
+  // 视图个性化设置
+  isDefault   Boolean  @default(false) @map("is_default")
+  isLocked    Boolean  @default(false) @map("is_locked")
+  createdBy   String   @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  // 关系
+  table       Table    @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@map("views")
+  @@index([tableId], map: "idx_views_table_id")
+  @@index([type], map: "idx_views_type")
+}
+
+// ============================================
+// 7. RecordLink 关联记录模型
+// 角色：支持 link_to_record 字段类型的双向关系
+// 为什么需要这个模型？
+//   - 当字段类型为 link_to_record 时，需要在两张表的记录间建立 N:M 关系
+//   - 例如："客户表"的"联系人"字段，关联"联系人表"的多条记录
+// ============================================
+model RecordLink {
+  id            String   @id @default(uuid()) @db.Uuid
+
+  // 源记录（从哪张表的哪条记录发起关联）
+  sourceTableId String   @map("source_table_id") @db.Uuid
+  sourceRecordId String   @map("source_record_id") @db.Uuid
+  sourceFieldId String   @map("source_field_id") @db.Uuid
+
+  // 目标记录（关联到哪张表的哪条记录）
+  targetTableId String   @map("target_table_id") @db.Uuid
+  targetRecordId String   @map("target_record_id") @db.Uuid
+
+  // 关联元数据
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  // 关系
+  sourceRecord  Record   @relation("SourceRecord", fields: [sourceRecordId], references: [id], onDelete: Cascade)
+  targetRecord  Record   @relation("TargetRecord", fields: [targetRecordId], references: [id], onDelete: Cascade)
+  sourceField   Field    @relation(fields: [sourceFieldId], references: [id], onDelete: Cascade)
+
+  @@map("record_links")
+  @@unique([sourceRecordId, sourceFieldId, targetRecordId], map: "record_links_unique_key")
+  @@index([sourceRecordId, sourceFieldId], map: "idx_record_links_source")
+  @@index([targetRecordId, targetTableId], map: "idx_record_links_target")
+  @@index([sourceTableId], map: "idx_record_links_source_table")
+  @@index([targetTableId], map: "idx_record_links_target_table")
+}
+
+// ============================================
+// 字段类型（Field.type）枚举值说明
+// ============================================
+// text         - 单行文本
+// long_text    - 多行文本
+// number       - 数字
+// currency     - 货币
+// percent      - 百分比
+// rating       - 评分
+// select       - 单选
+// multi_select - 多选
+// date         - 日期
+// created_time - 创建时间（系统字段）
+// modified_time - 修改时间（系统字段）
+// created_by   - 创建人（系统字段）
+// modified_by  - 修改人（系统字段）
+// lookup       - 查找引用（从关联记录中获取字段值）
+// formula      - 公式
+// link_to_record - 关联记录（核心：支持跨表引用）
+// attachment   - 附件
+// checkbox     - 复选框
+// url          - URL
+// email        - 邮箱
+// phone        - 电话
+// member       - 成员
+// auto_number  - 自动编号
+// barcode      - 条形码

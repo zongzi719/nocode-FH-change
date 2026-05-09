@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "records" ALTER COLUMN "created_by" SET DATA TYPE VARCHAR(255),
+ALTER COLUMN "updated_by" SET DATA TYPE VARCHAR(255);
